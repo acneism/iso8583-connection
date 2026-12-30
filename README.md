@@ -30,6 +30,10 @@ Import it (the `connection` alias is used throughout this README):
 
 ```go
 import (
+	"fmt"
+	"log"
+	"sync/atomic"
+
 	"github.com/moov-io/iso8583"
 	connection "github.com/moov-io/iso8583-connection"
 	"github.com/moov-io/iso8583-connection/server"
@@ -97,15 +101,24 @@ The following `connection.Option` values are supported (see `options.go`). Defau
 
 If you want to override default options, you can do this when creating instance of a client or setting it separately using `SetOptions(options...)` method.
 
+Use a fresh STAN (field 11) for each ping. If a reply is lost, `Send` returns `connection.ErrDuplicateRequestID` instead of writing another ping with the same STAN. Share the sequence with other requests on the connection. When this six-digit sequence wraps, avoid reusing a STAN while a reply could still arrive.
+
 ```go
+var lastSTAN atomic.Uint32
+nextSTAN := func() string {
+	return fmt.Sprintf("%06d", lastSTAN.Add(1)%1_000_000)
+}
+
 pingHandler := func(c *connection.Connection) {
-	// send ping/heartbeat message like this
 	ping := iso8583.NewMessage(specs.Spec87ASCII)
 	ping.MTI("0800")
-	_ = ping.Field(11, "000001")
-	response, err := c.Send(ping)
-	// handle error
-	_ = response
+	if err := ping.Field(11, nextSTAN()); err != nil {
+		log.Printf("setting ping STAN: %v", err)
+		return
+	}
+	if _, err := c.Send(ping); err != nil {
+		log.Printf("ping: %v", err)
+	}
 }
 
 inboundMessageHandler := func(c *connection.Connection, message *iso8583.Message) {
@@ -212,8 +225,8 @@ defer c.Close()
 // create iso8583 message
 message := iso8583.NewMessage(specs.Spec87ASCII)
 message.MTI("0800")
-// STAN (field 11) is required for request/response matching by default
-if err := message.Field(11, "000001"); err != nil {
+// Use the same STAN sequence as the ping handler above.
+if err := message.Field(11, nextSTAN()); err != nil {
 	// handle error
 }
 
@@ -247,6 +260,8 @@ Each pending `Send` on a connection needs a unique ID. Reusing a reserved ID ret
 If `Send` times out or a writer returns a `PackError` after writing starts, the connection reserves the ID until the first matching reply arrives or the connection closes. The late reply goes to `InboundMessageHandler` if configured, not to a newer `Send`. **If the peer never replies, the ID can remain reserved indefinitely** on that connection.
 
 A timeout in the queue or a failure or timeout during the built-in `message.Pack()` leaves the ID free because no bytes were sent. With `SetMessageWriter`, writing starts when the custom writer is called. Even if it reports a `PackError` before the timeout, the library cannot tell whether it already sent the message.
+
+With default STAN matching, `Send` rejects a `0401` repeat while the STAN of a timed-out `0400` is reserved. If your protocol requires the same STAN, configure `InboundMessageHandler` to process `0410` responses and send the repeat with `Reply`. `Reply` waits only for the write and does not register an ID. Both messages can produce a `0410` with the same STAN, so the handler must tolerate duplicates. The first matching `0410` releases the reservation.
 
 Even after the first reply, avoid reusing the ID while duplicate replies or calls to `RejectMessage` for the previous request are possible. Both match by ID alone.
 
